@@ -1,1 +1,8 @@
+# Required for your H3 PDD + SageAttention workflow
+https://github.com/cicalooo/ComfyUI-H3-PowerLoraStack.git
+https://github.com/kijai/ComfyUI-KJNodes.git
 
+# Strongly recommended for H3 Ref2VA & H3 PowerLoraStack report inspection
+https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite.git
+https://github.com/rgthree/rgthree-comfy.git
+https://github.com/pythongosssss/ComfyUI-Custom-Scripts.git
