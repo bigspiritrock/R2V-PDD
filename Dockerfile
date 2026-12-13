@@ -1,103 +1,127 @@
 # syntax=docker/dockerfile:1.7
-FROM nvidia/cuda:13.0.2-devel-ubuntu24.04
+FROM nvidia/cuda:13.0.2-cudnn-runtime-ubuntu24.04
 
-ARG DEBIAN_FRONTEND=noninteractive
 ARG COMFYUI_VERSION=v0.46.0
+ARG TORCH_VERSION=2.10.0
+ARG TORCHVISION_VERSION=0.25.0
+ARG TORCHAUDIO_VERSION=2.10.0
+ARG TRITON_VERSION=3.6.0
 ARG SAGE_WHEEL_NAME=sageattention-2.2.0+torch2.10.0.cu130.sm90fix1-cp312-cp312-linux_x86_64.whl
-ARG SAGE_WHEEL_URL=https://github.com/kodxana/runpod-sageattention/releases/download/0.1.1/${SAGE_WHEEL_NAME}
+ARG SAGE_WHEEL_URL=https://github.com/kodxana/runpod-sageattention/releases/download/0.1.1/sageattention-2.2.0+torch2.10.0.cu130.sm90fix1-cp312-cp312-linux_x86_64.whl
 
-ENV PYTHONUNBUFFERED=1 \
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
     PIP_ROOT_USER_ACTION=ignore \
+    PATH="/opt/venv/bin:/usr/local/cuda/bin:${PATH}" \
     NVIDIA_VISIBLE_DEVICES=all \
     NVIDIA_DRIVER_CAPABILITIES=compute,utility,video \
-    HF_HOME=/workspace/.cache/huggingface \
-    PATH="/opt/venv/bin:/usr/local/cuda/bin:${PATH}" \
-    LD_LIBRARY_PATH="/usr/local/cuda/lib64:${LD_LIBRARY_PATH}"
+    IMAGEIO_FFMPEG_EXE=/usr/bin/ffmpeg \
+    HF_HUB_ENABLE_HF_TRANSFER=0
 
-# 1. System packages (Python 3.12, compiler for Triton JIT, ffmpeg/OpenCV libs, rsync/curl)
+# 1. System dependencies (Python 3.12, build tools for Triton JIT, ffmpeg, OpenCV runtime libs, SSH)
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    python3 \
-    python3-venv \
-    python3-dev \
+    python3.12 \
+    python3.12-venv \
+    python3.12-dev \
     python3-pip \
+    build-essential \
     git \
     curl \
     wget \
+    aria2 \
     ca-certificates \
     ffmpeg \
+    libsndfile1 \
     libgl1 \
     libglib2.0-0 \
     libsm6 \
     libxext6 \
-    build-essential \
-    pkg-config \
-    rsync \
-    && rm -rf /var/lib/apt/lists/*
+    libxrender1 \
+    unzip \
+    openssh-server \
+    && rm -rf /var/lib/apt/lists/* \
+    && ln -sf /usr/bin/python3.12 /usr/bin/python
 
-# 2. Python 3.12 virtualenv + PyTorch 2.10.0 (cu130) + Triton
-RUN python3 -m venv /opt/venv && \
-    pip install --upgrade pip wheel setuptools && \
-    pip install torch==2.10.0 torchvision==0.25.0 torchaudio==2.10.0 \
-        --index-url https://download.pytorch.org/whl/cu130 && \
-    python -c "import triton; print('Triton preinstalled:', triton.__version__)" || \
-        pip install "triton>=3.6,<3.7" && \
-    pip freeze | grep -E '^(torch|torchvision|torchaudio|pytorch-triton|triton)==' > /opt/comfyui-runtime-constraints.txt && \
-    cat /opt/comfyui-runtime-constraints.txt
+# 2. Create isolated Python 3.12 venv and install PyTorch 2.10.0+cu130 + Triton 3.6.0
+RUN python3.12 -m venv /opt/venv && \
+    pip install --upgrade pip wheel setuptools packaging ninja && \
+    pip install \
+        "torch==${TORCH_VERSION}" \
+        "torchvision==${TORCHVISION_VERSION}" \
+        "torchaudio==${TORCHAUDIO_VERSION}" \
+        "triton==${TRITON_VERSION}" \
+        --index-url https://download.pytorch.org/whl/cu130
 
-ENV PIP_CONSTRAINT=/opt/comfyui-runtime-constraints.txt
-
-# 3. Install premade SageAttention wheel (local wheels/ copy if provided, else GitHub release)
+# 3. Install premade SageAttention 2.2.0 wheel (uses local wheels/ copy if present, otherwise downloads)
 COPY wheels/ /tmp/wheels/
-RUN set -eux; \
-    if [ -f "/tmp/wheels/${SAGE_WHEEL_NAME}" ]; then \
-        pip install "/tmp/wheels/${SAGE_WHEEL_NAME}"; \
+RUN if [ -f "/tmp/wheels/${SAGE_WHEEL_NAME}" ]; then \
+        echo "Installing local SageAttention wheel..."; \
+        pip install --no-deps "/tmp/wheels/${SAGE_WHEEL_NAME}"; \
     else \
-        curl -fL --retry 3 --retry-delay 5 -o "/tmp/${SAGE_WHEEL_NAME}" "${SAGE_WHEEL_URL}"; \
-        pip install "/tmp/${SAGE_WHEEL_NAME}"; \
-        rm -f "/tmp/${SAGE_WHEEL_NAME}"; \
-    fi; \
+        echo "Downloading SageAttention wheel from ${SAGE_WHEEL_URL}..."; \
+        curl -fSL --retry 3 -o "/tmp/wheels/${SAGE_WHEEL_NAME}" "${SAGE_WHEEL_URL}"; \
+        pip install --no-deps "/tmp/wheels/${SAGE_WHEEL_NAME}"; \
+    fi && \
     rm -rf /tmp/wheels
 
-# 4. Install ComfyUI v0.46.0 + Manager requirements + HuggingFace CLI (with hf_xet)
-RUN git clone --branch "${COMFYUI_VERSION}" --depth 1 https://github.com/Comfy-Org/ComfyUI.git /opt/ComfyUI && \
-    pip install --extra-index-url https://download.pytorch.org/whl/cu130 -r /opt/ComfyUI/requirements.txt && \
-    if [ -f /opt/ComfyUI/manager_requirements.txt ]; then \
-        pip install --extra-index-url https://download.pytorch.org/whl/cu130 -r /opt/ComfyUI/manager_requirements.txt; \
-    fi && \
-    pip install -U "huggingface_hub[hf_xet]"
+# 4. Lock core CUDA/PyTorch/Triton/SageAttention versions so ComfyUI & custom nodes cannot overwrite them
+RUN pip freeze | grep -E '^(torch|torchvision|torchaudio|triton|sageattention)==' > /etc/pip-constraints.txt && \
+    cat /etc/pip-constraints.txt
+ENV PIP_CONSTRAINT=/etc/pip-constraints.txt
 
-# 5. Install Custom Nodes
-WORKDIR /opt/ComfyUI/custom_nodes
+# 5. Install ComfyUI v0.46.0 + ComfyUI-Manager + HuggingFace CLI with Xet support
+WORKDIR /opt
+RUN git clone https://github.com/Comfy-Org/ComfyUI.git /opt/ComfyUI && \
+    cd /opt/ComfyUI && \
+    git checkout "${COMFYUI_VERSION}" && \
+    pip install --extra-index-url https://download.pytorch.org/whl/cu130 -r requirements.txt && \
+    if [ -f manager_requirements.txt ]; then pip install -r manager_requirements.txt; fi && \
+    pip install -U "huggingface_hub[hf_xet]>=1.0.0"
 
-# 5a. MiniMax H3 Power LoRA Stack (handles quantized runtime branch + dense->curve AdaLN + PDD head bank)
-RUN git clone --depth 1 https://github.com/cicalooo/ComfyUI-H3-PowerLoraStack.git && \
-    if [ -f ComfyUI-H3-PowerLoraStack/requirements.txt ]; then \
-        pip install -r ComfyUI-H3-PowerLoraStack/requirements.txt; \
-    fi
+# 6. Install custom nodes listed in custom_nodes.txt
+COPY custom_nodes.txt /opt/custom_nodes.txt
+RUN pip install opencv-python-headless && \
+    cd /opt/ComfyUI/custom_nodes && \
+    while IFS= read -r repo || [ -n "$repo" ]; do \
+        repo=$(echo "$repo" | sed 's/#.*//' | xargs); \
+        [ -z "$repo" ] && continue; \
+        dir=$(basename "$repo" .git); \
+        echo "=== Cloning $repo -> $dir ==="; \
+        git clone --depth 1 "$repo" "$dir"; \
+        if [ -f "$dir/requirements.txt" ]; then \
+            echo "=== Installing requirements for $dir ==="; \
+            grep -viE '^(torch|torchvision|torchaudio|triton|sageattention|opencv-python)([=<>!~].*)?$' "$dir/requirements.txt" > /tmp/node_reqs.txt || true; \
+            if [ -s /tmp/node_reqs.txt ]; then \
+                pip install -r /tmp/node_reqs.txt; \
+            fi; \
+            rm -f /tmp/node_reqs.txt; \
+        fi; \
+    done < /opt/custom_nodes.txt
 
-# 5b. KJNodes (provides "Patch Sage Attention KJ")
-RUN git clone --depth 1 https://github.com/kijai/ComfyUI-KJNodes.git && \
-    pip install -r ComfyUI-KJNodes/requirements.txt
+# 7. Register venv NVIDIA CUDA/cuDNN/NCCL shared libraries with ldconfig
+RUN find /opt/venv/lib/python3.12/site-packages/nvidia -maxdepth 2 -type d -name lib 2>/dev/null > /etc/ld.so.conf.d/venv-nvidia.conf && \
+    ldconfig
 
-# 5c. VideoHelperSuite (recommended for VHS_LoadVideo / VHS_VideoCombine in H3 workflows)
-RUN git clone --depth 1 https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite.git && \
-    pip install -r ComfyUI-VideoHelperSuite/requirements.txt
+# 8. Bundle your ComfyUI workflows
+COPY workflows/ /opt/workflows/
+RUN mkdir -p /opt/ComfyUI/user/default/workflows && \
+    cp -f /opt/workflows/*.json /opt/ComfyUI/user/default/workflows/ 2>/dev/null || true
 
-# 6. Sanity check core Python packages (without requiring a GPU during docker build)
+# 9. Add RunPod model downloader & entrypoint
+COPY scripts/download_models.sh /usr/local/bin/download_models
+COPY scripts/entrypoint.sh /entrypoint.sh
+RUN chmod +x /usr/local/bin/download_models /entrypoint.sh
+
+# 10. Build-time sanity verification (no GPU required)
 RUN python -c "import importlib.util, torch, triton; \
+    assert torch.__version__.startswith('2.10.0+cu130'), torch.__version__; \
+    assert triton.__version__.startswith('3.6.'), triton.__version__; \
     assert importlib.util.find_spec('sageattention') is not None; \
-    print('Torch:', torch.__version__, 'CUDA:', torch.version.cuda, 'Triton:', triton.__version__)" && \
+    print('Verified:', torch.__version__, 'triton:', triton.__version__)" && \
     pip show sageattention
 
-# 7. Bundle user workflow(s) and scripts
-COPY workflows/ /opt/workflows/
-COPY download_models.sh /usr/local/bin/download_models.sh
-COPY entrypoint.sh /usr/local/bin/entrypoint.sh
-RUN chmod +x /usr/local/bin/download_models.sh /usr/local/bin/entrypoint.sh
-
-WORKDIR /workspace
+WORKDIR /opt/ComfyUI
 EXPOSE 8188
-
-ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
+ENTRYPOINT ["/entrypoint.sh"]
