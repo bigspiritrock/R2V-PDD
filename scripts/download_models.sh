@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+if [[ -d /opt/venv/bin ]]; then
+    export PATH="/opt/venv/bin:${PATH}"
+fi
+
 # Auto-detect ComfyUI models directory (or override with MODELS_DIR=/path/to/models)
 if [[ -z "${MODELS_DIR:-}" ]]; then
     if [[ -d /workspace/models ]]; then
