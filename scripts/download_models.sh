@@ -49,7 +49,7 @@ download_hf_file() {
     local repo="$1"
     local repo_path="$2"
     local dest_file="$3"
-    local tmp_dir
+    local staging_dir="${MODELS_DIR}/.hf_staging"
 
     if [[ -s "${dest_file}" ]]; then
         echo "[SKIP] Already exists: ${dest_file}"
@@ -57,14 +57,11 @@ download_hf_file() {
     fi
 
     echo "[DOWN] ${repo} :: ${repo_path} -> ${dest_file}"
-    tmp_dir="$(mktemp -d "${MODELS_DIR}/.hf_dl_XXXXXX")"
-    trap 'rm -rf "${tmp_dir}"' RETURN
+    mkdir -p "${staging_dir}" "$(dirname "${dest_file}")"
 
-    hf download "${repo}" "${repo_path}" --local-dir "${tmp_dir}"
-    mkdir -p "$(dirname "${dest_file}")"
-    mv -f "${tmp_dir}/${repo_path}" "${dest_file}"
-    rm -rf "${tmp_dir}"
-    trap - RETURN
+    hf download "${repo}" "${repo_path}" --local-dir "${staging_dir}"
+    mv -f "${staging_dir}/${repo_path}" "${dest_file}"
+    rm -rf "${staging_dir}"
 }
 
 # 1. H3 Ref2VA Pruned INT8 ConvRot Diffusion Model (~21.0 GB)
