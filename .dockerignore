@@ -1,8 +1,3 @@
 .git
 .github
-.gitignore
-README.md
-workflows/README.md
-scripts/__pycache__
-*.log
-*.part
+*.md

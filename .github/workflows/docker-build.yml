@@ -7,94 +7,72 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
-    inputs:
-      comfyui_version:
-        description: "ComfyUI git tag to build"
-        required: false
-        default: "v0.46.0"
-        type: string
+
+permissions:
+  contents: read
+  packages: write
 
 env:
-  IMAGE_NAME: comfyui-minimax-h3
+  IMAGE_REPO: comfyui-minimax-h3
 
 jobs:
   build-and-push:
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-      packages: write
+    runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
       - name: Free runner disk space
         run: |
-          df -h /
-          sudo rm -rf \
-            /usr/share/dotnet \
-            /usr/local/lib/android \
-            /opt/ghc \
-            /usr/local/.ghcup \
-            /usr/local/share/powershell \
-            /opt/hostedtoolcache/CodeQL \
-            /usr/local/share/boost || true
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
           sudo docker system prune -af || true
-          df -h /
+          df -h
+
+      - name: Checkout repository
+        uses: actions/checkout@v6
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
 
-      - name: Compute lowercase image repositories and tags
+      - name: Check Docker Hub credentials and compute image tags
         id: meta
         env:
-          GH_OWNER: ${{ github.repository_owner }}
           DH_USER: ${{ secrets.DOCKERHUB_USERNAME }}
-          INPUT_COMFY_VER: ${{ inputs.comfyui_version }}
+          DH_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
         run: |
-          COMFY_VER="${INPUT_COMFY_VER:-v0.46.0}"
-          echo "comfyui_version=${COMFY_VER}" >> "$GITHUB_OUTPUT"
+          OWNER_LOWER="$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
+          SHORT_SHA="$(echo "${GITHUB_SHA}" | cut -c1-7)"
+          TAGS="ghcr.io/${OWNER_LOWER}/${IMAGE_REPO}:latest,ghcr.io/${OWNER_LOWER}/${IMAGE_REPO}:${SHORT_SHA}"
 
-          GHCR_REPO="ghcr.io/${GH_OWNER,,}/${IMAGE_NAME}"
-          SHORT_SHA="${GITHUB_SHA::7}"
-
-          TAGS="${GHCR_REPO}:latest,${GHCR_REPO}:${COMFY_VER}-cu130,${GHCR_REPO}:sha-${SHORT_SHA}"
-
-          if [[ -n "$DH_USER" ]]; then
-            DH_REPO="${DH_USER,,}/${IMAGE_NAME}"
-            TAGS="${TAGS},${DH_REPO}:latest,${DH_REPO}:${COMFY_VER}-cu130,${DH_REPO}:sha-${SHORT_SHA}"
+          if [ -n "${DH_USER}" ] && [ -n "${DH_TOKEN}" ]; then
+            DH_USER_LOWER="$(echo "${DH_USER}" | tr '[:upper:]' '[:lower:]')"
+            TAGS="${TAGS},${DH_USER_LOWER}/${IMAGE_REPO}:latest,${DH_USER_LOWER}/${IMAGE_REPO}:${SHORT_SHA}"
+            echo "dockerhub_enabled=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "dockerhub_enabled=false" >> "${GITHUB_OUTPUT}"
           fi
 
-          if [[ "${GITHUB_REF_TYPE:-}" == "tag" && -n "${GITHUB_REF_NAME:-}" ]]; then
-            TAGS="${TAGS},${GHCR_REPO}:${GITHUB_REF_NAME}"
-            if [[ -n "$DH_USER" ]]; then
-              TAGS="${TAGS},${DH_REPO}:${GITHUB_REF_NAME}"
-            fi
-          fi
+          echo "tags=${TAGS}" >> "${GITHUB_OUTPUT}"
 
-          echo "tags=${TAGS}" >> "$GITHUB_OUTPUT"
-
-      - name: Log in to GitHub Container Registry (GHCR)
-        uses: docker/login-action@v3
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Log in to Docker Hub (optional, if secrets configured)
-        if: ${{ secrets.DOCKERHUB_USERNAME != '' && secrets.DOCKERHUB_TOKEN != '' }}
-        uses: docker/login-action@v3
+      - name: Log in to Docker Hub
+        if: steps.meta.outputs.dockerhub_enabled == 'true'
+        uses: docker/login-action@v4
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Build and push Docker image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: ./Dockerfile
           platforms: linux/amd64
           push: true
+          provenance: false
+          sbom: false
           tags: ${{ steps.meta.outputs.tags }}
-          build-args: |
-            COMFYUI_VERSION=${{ steps.meta.outputs.comfyui_version }}

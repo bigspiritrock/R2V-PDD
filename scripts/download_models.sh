@@ -1,227 +1,241 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERIFY_SHA256=false
-WORKSPACE_ARG=""
+# Space-efficient RunPod Pod model downloader for MiniMax H3 Ref2VA (INT8 Pruned + 8-step PDD + FP16 Video VAE)
+# Usage:
+#   download-h3-models            # Standard setup (RTX 4090 & RTX 5090, ~45 GB total)
+#   download-h3-models --int8-te  # Optional: use 27.1 GB int8_convrot text encoder instead of 15.7 GB nvfp4_awq
 
-while [[ $# -gt 0 ]]; do
-  case "$1" in
-    --verify)
-      VERIFY_SHA256=true
-      shift
-      ;;
-    -h|--help)
-      echo "Usage: $(basename "$0") [--verify] [WORKSPACE_DIR]"
-      echo "  --verify       Run full sha256sum verification on every file (~44 GB)"
-      echo "  WORKSPACE_DIR  Target volume mount (default: \${WORKSPACE_DIR:-/workspace})"
-      exit 0
-      ;;
-    *)
-      WORKSPACE_ARG="$1"
-      shift
-      ;;
-  esac
+USE_INT8_TE="${H3_USE_INT8_TE:-false}"
+for arg in "$@"; do
+    case "$arg" in
+        --int8-te) USE_INT8_TE=true ;;
+        -h|--help)
+            echo "Usage: $0 [--int8-te]"
+            echo "  --int8-te   Download qwen3vl_32b_minimax_h3_int8_convrot.safetensors (27.1 GB)"
+            echo "              instead of qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors (15.7 GB, works on 4090 & 5090)"
+            exit 0
+            ;;
+        *)
+            echo "Unknown option: $arg" >&2
+            exit 1
+            ;;
+    esac
 done
 
-TARGET_ROOT="${WORKSPACE_ARG:-${WORKSPACE_DIR:-/workspace}}"
-MODELS_DIR="${TARGET_ROOT}/models"
+WORKSPACE="${RP_WORKSPACE:-/workspace}"
 
-if [[ ! -d "$TARGET_ROOT" ]]; then
-  echo "Error: Target volume directory '$TARGET_ROOT' does not exist." >&2
-  exit 1
+# Match the active models directory (reuse /workspace/ComfyUI/models if already used)
+if [[ -n "${MODELS_DIR:-}" ]]; then
+    TARGET_MODELS="${MODELS_DIR}"
+elif [[ -L /opt/ComfyUI/models ]]; then
+    TARGET_MODELS="$(readlink -f /opt/ComfyUI/models)"
+elif [[ -d "${WORKSPACE}/ComfyUI/models" && ! -d "${WORKSPACE}/models" ]]; then
+    TARGET_MODELS="${WORKSPACE}/ComfyUI/models"
+else
+    TARGET_MODELS="${WORKSPACE}/models"
 fi
 
+if [[ ! -d "${WORKSPACE}" ]]; then
+    echo "ERROR: ${WORKSPACE} does not exist. Attach a RunPod volume disk at /workspace." >&2
+    exit 1
+fi
+
+STAGE_DIR="${TARGET_MODELS}/.downloading"
 mkdir -p \
-  "${MODELS_DIR}/diffusion_models" \
-  "${MODELS_DIR}/text_encoders" \
-  "${MODELS_DIR}/vae" \
-  "${MODELS_DIR}/loras" \
-  "${MODELS_DIR}/h3_adaln"
+    "${TARGET_MODELS}/diffusion_models" \
+    "${TARGET_MODELS}/text_encoders" \
+    "${TARGET_MODELS}/vae" \
+    "${TARGET_MODELS}/loras" \
+    "${TARGET_MODELS}/h3_adaln" \
+    "${STAGE_DIR}"
 
-# Check free disk space (~44.2 GB required)
-FREE_KB=$(df -Pk "$MODELS_DIR" | awk 'NR==2 {print $4}')
-FREE_GB=$(( FREE_KB / 1024 / 1024 ))
-echo "Target models directory: ${MODELS_DIR} (~${FREE_GB} GB free)"
-if (( FREE_GB < 46 )); then
-  echo "WARNING: Less than 46 GB free on ${MODELS_DIR}. All 6 files require ~44.2 GB total." >&2
-fi
+# Prevent concurrent download runs from clobbering .part files
+LOCK_FILE="${TARGET_MODELS}/.download.lock"
+exec 9>"${LOCK_FILE}"
+flock 9
 
-validate_safetensors() {
-  local file="$1"
-  local min_bytes="$2"
-  python3 - "$file" "$min_bytes" <<'PYEOF'
-import json
-import os
-import struct
-import sys
+verify_safetensors() {
+    local filepath="$1"
+    local min_bytes="$2"
+    local expected_sha="${3:-}"
 
-path, min_bytes = sys.argv[1], int(sys.argv[2])
+    python3 - "$filepath" "$min_bytes" "$expected_sha" <<'PY'
+import hashlib, json, os, struct, sys
+
+path = sys.argv[1]
+min_bytes = int(sys.argv[2])
+expected_sha = sys.argv[3].strip()
+
 if not os.path.isfile(path):
     sys.exit(1)
+
 size = os.path.getsize(path)
 if size < min_bytes:
     print(f"File too small ({size} < {min_bytes}): {path}", file=sys.stderr)
     sys.exit(1)
+
 with open(path, "rb") as f:
     raw_len = f.read(8)
     if len(raw_len) < 8:
         sys.exit(1)
     header_len = struct.unpack("<Q", raw_len)[0]
-    if header_len == 0 or header_len > 100_000_000 or header_len + 8 > size:
-        print(f"Invalid safetensors header length ({header_len}): {path}", file=sys.stderr)
+    if header_len == 0 or header_len > 100_000_000 or 8 + header_len > size:
+        print(f"Invalid safetensors header in {path}", file=sys.stderr)
         sys.exit(1)
-    header = json.loads(f.read(header_len).decode("utf-8"))
-    if not isinstance(header, dict) or not header:
+    header_bytes = f.read(header_len)
+    json.loads(header_bytes.decode("utf-8"))
+
+if expected_sha:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(8 * 1024 * 1024), b""):
+            h.update(chunk)
+    actual = h.hexdigest()
+    if actual != expected_sha:
+        print(f"SHA256 mismatch for {path}: expected {expected_sha}, got {actual}", file=sys.stderr)
         sys.exit(1)
-PYEOF
+PY
 }
 
-resolve_download_url() {
-  local url="$1"
-  # Only send HF_TOKEN during initial redirect lookup so signed CDN/Xet URLs never get an extra Authorization header
-  if [[ -n "${HF_TOKEN:-}" && "$url" == https://huggingface.co/* ]]; then
-    curl -fsSL -o /dev/null -w '%{url_effective}' -H "Authorization: Bearer ${HF_TOKEN}" "$url"
-  else
-    echo "$url"
-  fi
-}
+# Build manifest: "dest|url|min_bytes|approx_bytes|sha256"
+ITEMS=(
+    "${TARGET_MODELS}/diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors|https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors|19000000000|20970000000|"
+    "${TARGET_MODELS}/vae/minimax_h3_video_vae_fp16.safetensors|https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/vae/minimax_h3_video_vae_fp16.safetensors|4500000000|5210000000|"
+    "${TARGET_MODELS}/vae/minimax_h3_audio_vae_fp32.safetensors|https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/vae/minimax_h3_audio_vae_fp32.safetensors|500000000|578000000|"
+    "${TARGET_MODELS}/loras/minimax_h3_ref2va_pdd_acc_8step_comfyui.safetensors|https://huggingface.co/aptech0081/MiniMax-H3-PDD-ComfyUI/resolve/main/minimax_h3_ref2va_pdd_acc_8step_comfyui.safetensors|1000000000|2550000000|5531fa0da887c24ec0083b0050ea9e4ff03c479cfbe21ef586d1c5c79bdc78a1"
+)
+
+if [[ "${USE_INT8_TE}" == "true" ]]; then
+    ITEMS+=("${TARGET_MODELS}/text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors|https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors|25000000000|27100000000|")
+else
+    ITEMS+=("${TARGET_MODELS}/text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors|https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors|14000000000|15690000000|")
+fi
+
+# Calculate remaining space needed (only for missing models, minus any already-allocated .part files)
+NEEDED_BYTES=0
+for entry in "${ITEMS[@]}"; do
+    IFS='|' read -r dest url min_bytes approx_bytes expected_sha <<< "$entry"
+    if [[ -f "$dest" ]] && verify_safetensors "$dest" "$min_bytes" ""; then
+        continue
+    fi
+    stage_file="${STAGE_DIR}/$(basename "$dest").part"
+    part_bytes=0
+    if [[ -f "$stage_file" ]]; then
+        part_bytes=$(stat -c %s "$stage_file" 2>/dev/null || echo 0)
+    fi
+    rem=$(( approx_bytes - part_bytes ))
+    if (( rem > 0 )); then
+        NEEDED_BYTES=$(( NEEDED_BYTES + rem ))
+    fi
+done
+
+FREE_BYTES=$(df -Pk "${TARGET_MODELS}" | awk 'NR==2 {printf "%.0f", $4 * 1024}')
+FREE_GB=$(( FREE_BYTES / 1024 / 1024 / 1024 ))
+NEEDED_GB=$(( (NEEDED_BYTES + 1073741823) / 1024 / 1024 / 1024 ))
+
+echo "[download_models] Target: ${TARGET_MODELS} | Free: ${FREE_GB} GiB | Remaining needed: ~${NEEDED_GB} GiB"
+if (( NEEDED_BYTES > 0 && FREE_BYTES < NEEDED_BYTES )); then
+    echo "ERROR: Insufficient free space on ${TARGET_MODELS}. Need ~${NEEDED_GB} GiB more, have ${FREE_GB} GiB free." >&2
+    exit 1
+fi
 
 download_file() {
-  local url="$1"
-  local dest="$2"
-  local min_bytes="$3"
-  local expected_sha256="$4"
-  local fallback_url="${5:-}"
+    local dest="$1"
+    local url="$2"
+    local min_bytes="$3"
+    local expected_sha="${4:-}"
+    local file
+    local stage_file
+    file="$(basename "$dest")"
+    stage_file="${STAGE_DIR}/${file}.part"
 
-  local dir
-  local base
-  dir="$(dirname "$dest")"
-  base="$(basename "$dest")"
-  mkdir -p "$dir"
-
-  if [[ -f "$dest" ]]; then
-    if validate_safetensors "$dest" "$min_bytes"; then
-      if [[ "$VERIFY_SHA256" == "true" ]]; then
-        echo "[check] Verifying SHA-256 for ${base}..."
-        if echo "${expected_sha256}  ${dest}" | sha256sum -c - >/dev/null 2>&1; then
-          echo "[skip] ${base} already present and SHA-256 verified."
-          return 0
-        else
-          echo "[warn] SHA-256 mismatch on ${dest}, re-downloading..."
-          rm -f "$dest"
-        fi
-      else
-        echo "[skip] ${base} already present and valid."
+    # Instant header check on existing completed model
+    if [[ -f "$dest" ]] && verify_safetensors "$dest" "$min_bytes" ""; then
+        echo "[SKIP] Already present & valid: $dest"
+        rm -f "${stage_file}" "${stage_file}.aria2"
         return 0
-      fi
-    else
-      echo "[warn] Existing ${dest} failed header check, re-downloading..."
-      rm -f "$dest"
     fi
-  fi
 
-  local part="${dest}.part"
-  local active_url
-  active_url="$(resolve_download_url "$url")"
-
-  echo "[download] ${base} -> ${dest}"
-  if ! aria2c \
-      -c \
-      -x 8 \
-      -s 8 \
-      -k 16M \
-      --file-allocation=none \
-      --auto-file-renaming=false \
-      --allow-overwrite=true \
-      --retry-wait=5 \
-      --max-tries=5 \
-      --console-log-level=warn \
-      --summary-interval=15 \
-      -d "$dir" \
-      -o "${base}.part" \
-      "$active_url"; then
-    if [[ -n "$fallback_url" ]]; then
-      echo "[warn] Primary URL failed, trying fallback for ${base}..."
-      rm -f "$part"
-      active_url="$(resolve_download_url "$fallback_url")"
-      aria2c \
-        -c \
-        -x 8 \
-        -s 8 \
-        -k 16M \
-        --file-allocation=none \
-        --auto-file-renaming=false \
-        --allow-overwrite=true \
-        --retry-wait=5 \
-        --max-tries=5 \
-        --console-log-level=warn \
-        --summary-interval=15 \
-        -d "$dir" \
-        -o "${base}.part" \
-        "$active_url"
-    else
-      echo "Error: Failed to download ${base}." >&2
-      return 1
+    echo "[DOWN] ${file} -> ${dest}"
+    local auth_args=()
+    if [[ -n "${HF_TOKEN:-}" ]]; then
+        auth_args=(--header="Authorization: Bearer ${HF_TOKEN}")
     fi
-  fi
 
-  if ! validate_safetensors "$part" "$min_bytes"; then
-    echo "Error: Downloaded file ${part} is corrupted or incomplete." >&2
-    return 1
-  fi
+    local attempt=1
+    local max_attempts=3
+    while (( attempt <= max_attempts )); do
+        if command -v aria2c >/dev/null 2>&1; then
+            if aria2c \
+                --continue=true \
+                --allow-overwrite=false \
+                --auto-file-renaming=false \
+                --max-connection-per-server=16 \
+                --split=16 \
+                --min-split-size=8M \
+                --max-tries=5 \
+                --retry-wait=3 \
+                --console-log-level=warn \
+                --summary-interval=15 \
+                "${auth_args[@]}" \
+                --dir="${STAGE_DIR}" \
+                --out="${file}.part" \
+                "$url"; then
+                break
+            fi
+        else
+            local curl_auth=()
+            if [[ -n "${HF_TOKEN:-}" ]]; then
+                curl_auth=(-H "Authorization: Bearer ${HF_TOKEN}")
+            fi
+            if curl -fL -C - "${curl_auth[@]}" -o "${stage_file}" "$url"; then
+                break
+            fi
+        fi
 
-  if [[ "$VERIFY_SHA256" == "true" || "$min_bytes" -lt 20000000 ]]; then
-    echo "[check] Verifying SHA-256 for ${base}..."
-    echo "${expected_sha256}  ${part}" | sha256sum -c -
-  fi
+        echo "[WARN] Download attempt ${attempt}/${max_attempts} failed for ${file}; retrying in 5s..." >&2
+        attempt=$(( attempt + 1 ))
+        sleep 5
+    done
 
-  mv -f "$part" "$dest"
-  echo "[done] ${dest}"
+    rm -f "${stage_file}.aria2"
+
+    if ! verify_safetensors "${stage_file}" "$min_bytes" "$expected_sha"; then
+        echo "ERROR: Verification failed for ${file}. Removing corrupt partial file." >&2
+        rm -f "${stage_file}" "${stage_file}.aria2"
+        exit 1
+    fi
+
+    # Atomic rename on the same volume disk (0 extra bytes used)
+    mv -f "${stage_file}" "${dest}"
+    echo "[ OK ] Ready: ${dest}"
 }
 
-# 1. Diffusion Model: MiniMax H3 Ref2VA Pruned INT8 ConvRot (~21.0 GB)
-download_file \
-  "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors" \
-  "${MODELS_DIR}/diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors" \
-  20000000000 \
-  "9255f52b6677845ad238f20dfaafa94727053694127ab7f255c048f0f9365779"
+# Download all large models
+for entry in "${ITEMS[@]}"; do
+    IFS='|' read -r dest url min_bytes approx_bytes expected_sha <<< "$entry"
+    download_file "$dest" "$url" "$min_bytes" "$expected_sha"
+done
 
-# 2. Text Encoder: Qwen3-VL 32B NVFP4 AWQ (~15.7 GB; works on both RTX 4090 & RTX 5090)
-download_file \
-  "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors" \
-  "${MODELS_DIR}/text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors" \
-  14000000000 \
-  "35a88d51044231fe332301d7a62aa81e3f2cba62febeb446e2c1e3e0ef76f2c6"
+# Ensure the small 5.26 MB AdaLN SiLU time-embedding grid is present
+GRID_DEST="${TARGET_MODELS}/h3_adaln/h3_silu_temb_grid.safetensors"
+GRID_SHA="30eb3c2cc7fb6b470d9717ff840d359313ac27cd64b705e32da1baa10f72d6a8"
+if [[ -f "${GRID_DEST}" ]] && verify_safetensors "${GRID_DEST}" 4000000 ""; then
+    echo "[SKIP] Already present & valid: ${GRID_DEST}"
+elif [[ -f /opt/h3_adaln/h3_silu_temb_grid.safetensors ]] && verify_safetensors "/opt/h3_adaln/h3_silu_temb_grid.safetensors" 4000000 "${GRID_SHA}"; then
+    cp -f /opt/h3_adaln/h3_silu_temb_grid.safetensors "${GRID_DEST}"
+    echo "[ OK ] Seeded: ${GRID_DEST}"
+else
+    download_file \
+        "${GRID_DEST}" \
+        "https://huggingface.co/deAPI-ai/minimax-h3-33b-int8/resolve/main/loras/h3_silu_temb_grid.safetensors" \
+        4000000 \
+        "${GRID_SHA}"
+fi
 
-# 3. Video VAE FP16 (~5.21 GB)
-download_file \
-  "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/vae/minimax_h3_video_vae_fp16.safetensors" \
-  "${MODELS_DIR}/vae/minimax_h3_video_vae_fp16.safetensors" \
-  4800000000 \
-  "7c1f131492e7eddacaac9069a61b81bdd39de5cc96561e677c5eab1cdce5e522"
-
-# 4. Audio VAE FP32 (~605 MB)
-download_file \
-  "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/vae/minimax_h3_audio_vae_fp32.safetensors" \
-  "${MODELS_DIR}/vae/minimax_h3_audio_vae_fp32.safetensors" \
-  550000000 \
-  "8e505d95dd1561d47abd43d4238fd40d9bb1ae9e147ed0a4cba778d76ae4db48"
-
-# 5. 8-Step PDD Acceleration LoRA for Ref2VA (~1.66 GB, placed in models/loras for ComfyUI-H3-PowerLoraStack)
-download_file \
-  "https://huggingface.co/aptech0081/MiniMax-H3-PDD-ComfyUI/resolve/main/minimax_h3_ref2va_pdd_acc_8step_comfyui.safetensors" \
-  "${MODELS_DIR}/loras/minimax_h3_ref2va_pdd_acc_8step_comfyui.safetensors" \
-  1500000000 \
-  "5531fa0da887c24ec0083b0050ea9e4ff03c479cfbe21ef586d1c5c79bdc78a1"
-
-# 6. Small AdaLN SiLU time-embedding grid (~5.51 MB) for dense->curve PDD LoRA rebasing
-download_file \
-  "https://raw.githubusercontent.com/Larryvrh/ComfyUI-MiniMax-H3-Turbo/a7624b4c00626a8ae7e78860769389d706565190/h3_silu_temb_grid.safetensors" \
-  "${MODELS_DIR}/h3_adaln/h3_silu_temb_grid.safetensors" \
-  5000000 \
-  "30eb3c2cc7fb6b470d9717ff840d359313ac27cd64b705e32da1baa10f72d6a8" \
-  "https://huggingface.co/deAPI-ai/minimax-h3-33b-int8/resolve/main/loras/h3_silu_temb_grid.safetensors"
+rmdir "${STAGE_DIR}" 2>/dev/null || true
 
 echo ""
-echo "All MiniMax-H3 models and LoRAs downloaded to ${MODELS_DIR} with zero cache overhead."
-echo "Refresh your browser in ComfyUI (or run 'restart_comfyui') to see all files in dropdowns."
+echo "[download_models] All MiniMax H3 Ref2VA PDD models are ready in: ${TARGET_MODELS}"
+du -sh "${TARGET_MODELS}"
