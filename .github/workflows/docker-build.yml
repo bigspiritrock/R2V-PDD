@@ -14,6 +14,7 @@ permissions:
 
 env:
   IMAGE_REPO: comfyui-minimax-h3
+  IMAGE_TAG: v0.46.0-cu130-pt2.10
 
 jobs:
   build-and-push:
@@ -39,12 +40,11 @@ jobs:
           DH_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
         run: |
           OWNER_LOWER="$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
-          SHORT_SHA="$(echo "${GITHUB_SHA}" | cut -c1-7)"
-          TAGS="ghcr.io/${OWNER_LOWER}/${IMAGE_REPO}:latest,ghcr.io/${OWNER_LOWER}/${IMAGE_REPO}:${SHORT_SHA}"
+          TAGS="ghcr.io/${OWNER_LOWER}/${IMAGE_REPO}:${IMAGE_TAG}"
 
           if [ -n "${DH_USER}" ] && [ -n "${DH_TOKEN}" ]; then
             DH_USER_LOWER="$(echo "${DH_USER}" | tr '[:upper:]' '[:lower:]')"
-            TAGS="${TAGS},${DH_USER_LOWER}/${IMAGE_REPO}:latest,${DH_USER_LOWER}/${IMAGE_REPO}:${SHORT_SHA}"
+            TAGS="${TAGS},${DH_USER_LOWER}/${IMAGE_REPO}:${IMAGE_TAG}"
             echo "dockerhub_enabled=true" >> "${GITHUB_OUTPUT}"
           else
             echo "dockerhub_enabled=false" >> "${GITHUB_OUTPUT}"
