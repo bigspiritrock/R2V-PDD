@@ -51,10 +51,11 @@ start_comfyui() {
             ln -s /workspace/workflows "${COMFY_DIR}/user/default/workflows"
         fi
 
-        # Allow extra user-installed custom nodes on /workspace to persist alongside baked ones
+# Allow extra user-installed custom nodes on /workspace to persist alongside baked ones
         cat > "${COMFY_DIR}/extra_model_paths.yaml" <<'EOF'
 workspace_custom_nodes:
-  custom_nodes: /workspace/custom_nodes
+  base_path: /workspace
+  custom_nodes: custom_nodes
 EOF
 
         ln -sf /var/log/comfyui.log /workspace/comfyui.log || true
