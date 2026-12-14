@@ -53,7 +53,7 @@ RUN python3 -c "import torch, torchvision, torchaudio, triton; \
 
 ENV PIP_CONSTRAINT=/opt/pip-constraints.txt
 
-# 3. Install premade SageAttention 2.2.0 wheel (RTX 4090 & RTX 5090)
+# 3. Install premade SageAttention 2.2.0 wheel (SM 80/86/89/90a/120 -> supports RTX 4090 & RTX 5090)
 RUN python3 -m pip install --no-cache-dir "${SAGE_WHEEL_URL}" \
     && python3 -c "import sageattention; print('SageAttention:', sageattention.__file__)"
 
@@ -93,7 +93,7 @@ RUN mkdir -p /opt/h3_adaln \
     && echo "${H3_GRID_SHA256}  /opt/h3_adaln/h3_silu_temb_grid.safetensors" | sha256sum -c - \
     && cp /opt/h3_adaln/h3_silu_temb_grid.safetensors /opt/ComfyUI/custom_nodes/ComfyUI-H3-PowerLoraStack/h3_silu_temb_grid.safetensors
 
-# 7. Bake config, workflows, download script, and RunPod /post_start.sh hook
+# 7. Bake ComfyUI light mode config, workflows, and RunPod startup/download scripts
 COPY config/comfy.settings.json /opt/config/comfy.settings.json
 COPY workflows/ /opt/workflows/
 COPY scripts/download_models.sh /opt/scripts/download_models.sh
@@ -101,9 +101,6 @@ COPY scripts/start_comfy.sh /opt/start_comfy.sh
 
 RUN chmod +x /opt/scripts/download_models.sh /opt/start_comfy.sh \
     && ln -sf /opt/scripts/download_models.sh /usr/local/bin/download-h3-models \
-    && if [ -f /post_start.sh ]; then mv /post_start.sh /post_start.base.sh; fi \
-    && printf '#!/usr/bin/env bash\nexec /opt/start_comfy.sh --from-post-start\n' > /post_start.sh \
-    && chmod +x /post_start.sh \
     && rm -rf /tmp/pip-cache /tmp/uv-cache
 
 ENV PIP_CACHE_DIR=/workspace/.cache/pip \
@@ -116,5 +113,4 @@ ENV PIP_CACHE_DIR=/workspace/.cache/pip \
 WORKDIR /opt/ComfyUI
 EXPOSE 8188 8888 22
 
-# Keep RunPod's native /start.sh as CMD; it calls /post_start.sh automatically
-CMD ["/start.sh"]
+CMD ["/opt/start_comfy.sh"]
