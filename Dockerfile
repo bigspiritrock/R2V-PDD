@@ -65,11 +65,7 @@ RUN if [ -f "/tmp/wheels/${SAGE_WHEEL_NAME}" ]; then \
 
 # 4. Scope PyTorch/Triton/SageAttention version pins to /opt/venv only
 RUN /opt/venv/bin/pip freeze | grep -E '^(torch|torchvision|torchaudio|triton|sageattention)==' > /etc/pip-constraints.txt && \
-    cat <<'EOF' > /opt/venv/pip.conf
-[global]
-constraint = /etc/pip-constraints.txt
-extra-index-url = https://download.pytorch.org/whl/cu130
-EOF
+    printf '[global]\nconstraint = /etc/pip-constraints.txt\nextra-index-url = https://download.pytorch.org/whl/cu130\n' > /opt/venv/pip.conf && \
     cat /etc/pip-constraints.txt
 
 # 5. Install ComfyUI v0.46.0 + ComfyUI-Manager + HuggingFace CLI with Xet support
