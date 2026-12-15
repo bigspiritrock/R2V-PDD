@@ -57,11 +57,12 @@ ENV PIP_CONSTRAINT=/opt/pip-constraints.txt
 RUN python3 -m pip install --no-cache-dir "${SAGE_WHEEL_URL}" \
     && python3 -c "import sageattention; print('SageAttention:', sageattention.__file__)"
 
-# Expose CUDA 13 pip wheel shared libs
-RUN printf "/usr/local/lib/python3.12/dist-packages/nvidia/cu13/lib\n/usr/local/lib/python3.12/dist-packages/nvidia/nccl/lib\n/usr/local/lib/python3.12/dist-packages/nvidia/cudnn/lib\n" \
-    > /etc/ld.so.conf.d/nvidia-pip-cu13.conf && ldconfig
+# Expose CUDA 13 pip wheel shared libs FIRST (before system /usr/local/cuda-13.0)
+# Do NOT put /usr/local/cuda/lib64 in runtime LD_LIBRARY_PATH (mixed 13.0/13.1 cuBLASLt causes CUBLAS_STATUS_NOT_INITIALIZED)
+RUN python3 -c "import glob; print('\n'.join(sorted(glob.glob('/usr/local/lib/python*/dist-packages/nvidia/*/lib'))))" \
+    > /etc/ld.so.conf.d/00-nvidia-pip-cu13.conf && ldconfig
 
-ENV LD_LIBRARY_PATH=/usr/local/nvidia/lib:/usr/local/nvidia/lib64:/usr/local/cuda/lib64:/usr/local/lib/python3.12/dist-packages/nvidia/cu13/lib:/usr/local/lib/python3.12/dist-packages/nvidia/nccl/lib:/usr/local/lib/python3.12/dist-packages/nvidia/cudnn/lib
+ENV LD_LIBRARY_PATH=/usr/local/lib/python3.12/dist-packages/nvidia/cu13/lib:/usr/local/lib/python3.12/dist-packages/nvidia/cudnn/lib:/usr/local/lib/python3.12/dist-packages/nvidia/nccl/lib:/usr/local/lib/python3.12/dist-packages/nvidia/cusparselt/lib:/usr/local/lib/python3.12/dist-packages/nvidia/nvshmem/lib:/usr/local/nvidia/lib:/usr/local/nvidia/lib64
 
 # 4. Install ComfyUI v0.46.0 + Manager requirements + audio helpers
 RUN git clone --depth 1 --branch "${COMFYUI_VERSION}" https://github.com/Comfy-Org/ComfyUI.git /opt/ComfyUI \
