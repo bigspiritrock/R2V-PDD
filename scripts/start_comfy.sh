@@ -132,7 +132,26 @@ else
     echo "[start_comfy] AUTO_DOWNLOAD_MODELS=false; skipping automatic model download."
 fi
 
-# 3. Launch ComfyUI in a restart-friendly background loop (supports ComfyUI-Manager "Restart")
+# 3. Ensure PyTorch's bundled CUDA 13 libs come first and strip /usr/local/cuda*/lib64 from LD_LIBRARY_PATH
+PIP_NVIDIA_LIBS="$(python3 -c "import glob; print(':'.join(sorted(glob.glob('/usr/local/lib/python*/dist-packages/nvidia/*/lib'))))")"
+CLEAN_LD="$(printf '%s' "${LD_LIBRARY_PATH:-}" | tr ':' '\n' | grep -Ev '^/usr/local/cuda(-[0-9.]+)?(/targets/[^/]+)?/lib(64)?$' | grep -v '/dist-packages/nvidia/' | paste -sd: - || true)"
+export LD_LIBRARY_PATH="${PIP_NVIDIA_LIBS}${CLEAN_LD:+:${CLEAN_LD}}"
+
+# Quick cuBLASLt sanity check logged on boot
+python3 - <<'PY' || true
+import torch
+print("[cublas_check] PyTorch:", torch.__version__, "Device:", torch.cuda.get_device_name(0))
+for dt in (torch.float16, torch.float32):
+    u = torch.randn((14, 4096), device="cuda:0", dtype=dt)
+    v = torch.randn((4096, 4096), device="cuda:0", dtype=dt)
+    _ = torch.nn.functional.linear(u, v)
+torch.cuda.synchronize()
+with open("/proc/self/maps", encoding="utf-8") as f:
+    libs = sorted({line.split()[-1] for line in f if any(k in line for k in ("libcublas", "libnvJitLink"))})
+print("[cublas_check] OK | Loaded:", libs)
+PY
+
+# 4. Launch ComfyUI in a restart-friendly background loop (supports ComfyUI-Manager "Restart")
 start_comfyui_loop() {
     cd "${COMFY_DIR}"
     local extra_args="${COMFYUI_EXTRA_ARGS:-}"
